@@ -126,6 +126,36 @@ func TestCollectionUsernameQueryParam(t *testing.T) {
 	}
 }
 
+// TestCollectionSort verifies that Discogs is asked to sort each page:
+// newest first for sort=added, A to Z by artist for anything else.
+func TestCollectionSort(t *testing.T) {
+	cases := map[string][2]string{
+		"":             {"artist", "asc"},
+		"?sort=added":  {"added", "desc"},
+		"?sort=artist": {"artist", "asc"},
+		"?sort=bogus":  {"artist", "asc"},
+	}
+	for query, want := range cases {
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			got := [2]string{r.URL.Query().Get("sort"), r.URL.Query().Get("sort_order")}
+			if got != want {
+				t.Errorf("%q: expected sort %v, got %v", query, want, got)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(w).Encode(discogsCollection{ //nolint:errcheck
+				Pagination: discogsPagination{Page: 1, Pages: 1, PerPage: 100, Items: 0},
+			})
+		}))
+		a := &app{discogsBase: ts.URL, httpClient: ts.Client(), token: "test-token", defaultUsername: "testuser"}
+		w := httptest.NewRecorder()
+		a.collectionHandler(w, httptest.NewRequest(http.MethodGet, "/collection"+query, nil))
+		ts.Close()
+		if w.Code != http.StatusOK {
+			t.Fatalf("%q: expected 200, got %d", query, w.Code)
+		}
+	}
+}
+
 // TestCollectionPagination verifies that the page param is forwarded to Discogs
 // and the response is returned as a paginated envelope.
 func TestCollectionPagination(t *testing.T) {
@@ -133,8 +163,8 @@ func TestCollectionPagination(t *testing.T) {
 		if r.URL.Query().Get("page") != "2" {
 			t.Errorf("expected page=2, got %q", r.URL.Query().Get("page"))
 		}
-		if r.URL.Query().Get("per_page") != "50" {
-			t.Errorf("expected per_page=50, got %q", r.URL.Query().Get("per_page"))
+		if r.URL.Query().Get("per_page") != "100" {
+			t.Errorf("expected per_page=100, got %q", r.URL.Query().Get("per_page"))
 		}
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(discogsCollection{ //nolint:errcheck
@@ -269,6 +299,30 @@ func TestMetricsMiddlewareSkipsPaths(t *testing.T) {
 	}
 }
 
+// TestDiscogsRequestsCounted verifies that a Discogs 429 is counted under its
+// status code, so an alert can tell when the rate limit is hit.
+func TestDiscogsRequestsCounted(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer ts.Close()
+
+	counter := prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "test_discogs_requests_total",
+		Help: "test",
+	}, []string{"status_code"})
+	a := &app{discogsBase: ts.URL, httpClient: ts.Client(), token: "test-token", defaultUsername: "testuser", discogsRequests: counter}
+	w := httptest.NewRecorder()
+	a.collectionHandler(w, httptest.NewRequest(http.MethodGet, "/collection", nil))
+
+	if w.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502, got %d", w.Code)
+	}
+	if got := testutil.ToFloat64(counter.WithLabelValues("429")); got != 1 {
+		t.Fatalf("expected one 429 counted, got %v", got)
+	}
+}
+
 // TestCollectionSizeGaugeIsSet verifies that a successful collection fetch sets
 // the discogs_collection_size gauge to the total collection size from Discogs pagination.
 func TestCollectionSizeGaugeIsSet(t *testing.T) {
@@ -309,15 +363,15 @@ func TestCollectionSizeGaugeIsSet(t *testing.T) {
 	}
 }
 
-// TestCollectionDefaultPagination verifies that page=1 and per_page=50 are sent
+// TestCollectionDefaultPagination verifies that page=1 and per_page=100 are sent
 // to Discogs when no params are provided.
 func TestCollectionDefaultPagination(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Get("page") != "1" {
 			t.Errorf("expected page=1, got %q", r.URL.Query().Get("page"))
 		}
-		if r.URL.Query().Get("per_page") != "50" {
-			t.Errorf("expected per_page=50, got %q", r.URL.Query().Get("per_page"))
+		if r.URL.Query().Get("per_page") != "100" {
+			t.Errorf("expected per_page=100, got %q", r.URL.Query().Get("per_page"))
 		}
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(discogsCollection{ //nolint:errcheck

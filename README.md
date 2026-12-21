@@ -15,6 +15,7 @@ Go proxy that exposes a Discogs vinyl collection as a clean JSON API.
 |---|---|---|
 | `username` | `cujarrett` | Discogs username |
 | `page` | `1` | Page number (>= 1, must not exceed total pages) |
+| `sort` | `artist` | `artist` sorts A to Z by artist. `added` sorts newest first. Each page holds 100 records. |
 
 Response shape:
 

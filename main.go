@@ -91,6 +91,7 @@ type app struct {
 	consumerSecret  string
 	defaultUsername string
 	collectionSize  prometheus.Gauge
+	discogsRequests *prometheus.CounterVec
 	requestsTotal   *prometheus.CounterVec
 	requestDuration *prometheus.HistogramVec
 	redisClient     *redis.Client // nil when cache is not configured
@@ -199,6 +200,9 @@ func (a *app) fetchPage(ctx context.Context, token, url string) (discogsCollecti
 	}
 	defer func() { _ = resp.Body.Close() }()
 
+	if a.discogsRequests != nil {
+		a.discogsRequests.WithLabelValues(strconv.Itoa(resp.StatusCode)).Inc()
+	}
 	if resp.StatusCode == http.StatusNotFound {
 		return discogsCollection{}, errUserNotFound
 	}
@@ -248,8 +252,8 @@ func healthHandler(w http.ResponseWriter, _ *http.Request) {
 }
 
 // collectionHandler proxies a single page of the Discogs collection and returns
-// it as a paginated envelope. The page and per_page query params are forwarded
-// directly to Discogs so the Discogs-reported pagination metadata is used as-is.
+// it as a paginated envelope. Discogs sorts the pages, so a client can show
+// each page as it arrives without reordering what is already on screen.
 func (a *app) collectionHandler(w http.ResponseWriter, r *http.Request) {
 	username := a.defaultUsername
 	if q := r.URL.Query().Get("username"); q != "" {
@@ -271,13 +275,21 @@ func (a *app) collectionHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// sort=added: newest first. Anything else: A to Z by artist.
+	sort := "sort=artist&sort_order=asc"
+	if r.URL.Query().Get("sort") == "added" {
+		sort = "sort=added&sort_order=desc"
+	}
+
+	// 100 is the largest page Discogs serves.
+	// A 5,000 record collection then stays under its 60 requests a minute.
 	pageURL := fmt.Sprintf(
-		"%s/users/%s/collection/folders/0/releases?per_page=50&page=%d",
-		a.discogsBase, url.PathEscape(username), page,
+		"%s/users/%s/collection/folders/0/releases?per_page=100&page=%d&%s",
+		a.discogsBase, url.PathEscape(username), page, sort,
 	)
 
 	// Check Redis cache before hitting Discogs.
-	cacheKey := fmt.Sprintf("collection:%s:%d", username, page)
+	cacheKey := fmt.Sprintf("collection:%s:%s:%d", username, sort, page)
 	if a.redisClient != nil {
 		if cached, err := a.redisClient.Get(r.Context(), cacheKey).Bytes(); err == nil {
 			w.Header().Set("Content-Type", "application/json")
@@ -385,7 +397,19 @@ func main() {
 		Name: "discogs_collection_size",
 		Help: "Number of records returned from Discogs on the most recent successful fetch.",
 	})
-	reg.MustRegister(requestsTotal, requestDuration, collectionSize)
+	// Discogs allows 60 requests a minute and answers 429 past that.
+	// The rate of this counter shows how close the API runs to the limit.
+	discogsRequests := prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "discogs_requests_total",
+			Help: "Total number of requests sent to Discogs by response status code.",
+		},
+		[]string{"status_code"},
+	)
+	reg.MustRegister(requestsTotal, requestDuration, collectionSize, discogsRequests)
+	// Prometheus sees no increase when a series is born at 1.
+	// Starting 429 at zero lets the first one fire the alert.
+	discogsRequests.WithLabelValues("429")
 
 	// Service Binding root - $SERVICE_BINDING_ROOT env or /bindings by convention.
 	bindingRoot := os.Getenv("SERVICE_BINDING_ROOT")
@@ -426,6 +450,7 @@ func main() {
 		consumerSecret:  os.Getenv("DISCOGS_CONSUMER_SECRET"),
 		defaultUsername: "cujarrett",
 		collectionSize:  collectionSize,
+		discogsRequests: discogsRequests,
 		requestsTotal:   requestsTotal,
 		requestDuration: requestDuration,
 		redisClient:     redisClient,
