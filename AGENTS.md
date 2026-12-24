@@ -42,6 +42,8 @@ Dockerfile       # Multi-stage ARM64 build
 - Config is read once at startup in `main()`, never per-request
 - Handlers are methods on `*app` for testability without globals
 - The cache is Redis, found through the `cache` service binding. With no binding, caching is off
+- The default user's pages stay in Redis for 7 days. Past `CACHE_TTL`, a visitor gets the saved page and a refresh runs behind it
+- Other users' pages expire at `CACHE_TTL`
 - CORS is locked to `https://myvinyl.mattjarrett.dev`, never a wildcard
 
 ## Endpoints
@@ -58,7 +60,7 @@ Dockerfile       # Multi-stage ARM64 build
 | `PORT` | `8080` | Port to listen on |
 | `METRICS_PORT` | `9090` | Port for `/metrics` |
 | `SERVICE_BINDING_ROOT` | `/bindings` | Where the platform mounts service bindings |
-| `CACHE_TTL` | `5m` | How long a cached Discogs response lives |
+| `CACHE_TTL` | `5m` | Age at which a saved page is refreshed, or expires for other users |
 
 ## Coding Conventions
 

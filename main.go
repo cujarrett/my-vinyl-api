@@ -98,6 +98,14 @@ type app struct {
 	cacheTTL        time.Duration
 }
 
+// cacheKeep is how long the default user's saved pages stay in Redis.
+// Past cacheTTL a page is still served, and a refresh runs behind it.
+const cacheKeep = 7 * 24 * time.Hour
+
+// refreshEvery spaces out refreshes of one page, so a Discogs outage or rate
+// limit gets one retry a minute instead of one per visitor.
+const refreshEvery = time.Minute
+
 // readBindingFile reads a single key from a Service Binding volume mount.
 // Returns an empty string if the file does not exist or cannot be read.
 func readBindingFile(root, binding, key string) string {
@@ -177,6 +185,9 @@ func (a *app) metricsMiddleware(next http.Handler) http.Handler {
 
 // errUserNotFound is Discogs answering 404 for a username that does not exist.
 var errUserNotFound = errors.New("discogs user not found")
+
+// errPageOutOfRange is a page number past the end of the collection.
+var errPageOutOfRange = errors.New("page out of range")
 
 // fetchPage makes a single authenticated GET request to Discogs and decodes
 // the response into a discogsCollection.
@@ -288,25 +299,85 @@ func (a *app) collectionHandler(w http.ResponseWriter, r *http.Request) {
 		a.discogsBase, url.PathEscape(username), page, sort,
 	)
 
-	// Check Redis cache before hitting Discogs.
 	cacheKey := fmt.Sprintf("collection:%s:%s:%d", username, sort, page)
-	if a.redisClient != nil {
-		if cached, err := a.redisClient.Get(r.Context(), cacheKey).Bytes(); err == nil {
-			w.Header().Set("Content-Type", "application/json")
-			w.Header().Set("X-Cache", "HIT")
-			w.Write(cached) //nolint:errcheck
-			return
-		}
+	// Anyone can ask for any username, and Redis has little memory.
+	// Only the default user's pages are kept past cacheTTL.
+	keep := a.cacheTTL
+	if username == a.defaultUsername {
+		keep = max(cacheKeep, a.cacheTTL)
 	}
 
-	dc, err := a.fetchPage(r.Context(), a.discogsToken(), pageURL)
-	if errors.Is(err, errUserNotFound) {
+	if saved, age, ok := a.savedPage(r.Context(), cacheKey, keep); ok {
+		cacheStatus := "HIT"
+		if age >= a.cacheTTL {
+			cacheStatus = "STALE"
+			go a.refreshPage(cacheKey, pageURL, page, keep)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Cache", cacheStatus)
+		w.Write(saved) //nolint:errcheck
+		return
+	}
+
+	b, err := a.buildPage(r.Context(), cacheKey, pageURL, page, keep)
+	switch {
+	case errors.Is(err, errUserNotFound):
 		writeJSONError(w, "user not found", http.StatusNotFound)
+		return
+	case errors.Is(err, errPageOutOfRange):
+		writeJSONError(w, "page out of range", http.StatusBadRequest)
+		return
+	case err != nil:
+		writeJSONError(w, "failed to fetch collection", http.StatusBadGateway)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Write(b) //nolint:errcheck
+}
+
+// savedPage returns a page from Redis and its age.
+// Every page is saved for keep, so the time it has left gives its age.
+func (a *app) savedPage(ctx context.Context, cacheKey string, keep time.Duration) ([]byte, time.Duration, bool) {
+	if a.redisClient == nil {
+		return nil, 0, false
+	}
+	pipe := a.redisClient.Pipeline()
+	get := pipe.Get(ctx, cacheKey)
+	left := pipe.PTTL(ctx, cacheKey)
+	if _, err := pipe.Exec(ctx); err != nil {
+		return nil, 0, false
+	}
+	return []byte(get.Val()), keep - left.Val(), true
+}
+
+// refreshPage fetches a page again after the visitor already has the saved copy.
+//   - Discogs fails: the saved copy stays.
+//   - The user or page is gone: the saved copy is deleted.
+func (a *app) refreshPage(cacheKey, pageURL string, page int, keep time.Duration) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	// Only the first caller each refreshEvery gets to set this key.
+	first, err := a.redisClient.SetNX(ctx, "refreshing:"+cacheKey, 1, refreshEvery).Result()
+	if err != nil || !first {
+		return
+	}
+	_, err = a.buildPage(ctx, cacheKey, pageURL, page, keep)
+	if errors.Is(err, errUserNotFound) || errors.Is(err, errPageOutOfRange) {
+		a.redisClient.Del(ctx, cacheKey)
 		return
 	}
 	if err != nil {
-		writeJSONError(w, "failed to fetch collection", http.StatusBadGateway)
-		return
+		log.Printf("refresh failed, keeping the saved page: %v", err)
+	}
+}
+
+// buildPage fetches one page from Discogs, converts it to the response body
+// and saves it in Redis.
+func (a *app) buildPage(ctx context.Context, cacheKey, pageURL string, page int, keep time.Duration) ([]byte, error) {
+	dc, err := a.fetchPage(ctx, a.discogsToken(), pageURL)
+	if err != nil {
+		return nil, err
 	}
 
 	// Validate the requested page doesn't exceed the Discogs total.
@@ -316,8 +387,7 @@ func (a *app) collectionHandler(w http.ResponseWriter, r *http.Request) {
 		totalPages = 1
 	}
 	if page > totalPages {
-		writeJSONError(w, "page out of range", http.StatusBadRequest)
-		return
+		return nil, errPageOutOfRange
 	}
 
 	items := make([]collectionItem, 0, len(dc.Releases))
@@ -352,17 +422,14 @@ func (a *app) collectionHandler(w http.ResponseWriter, r *http.Request) {
 
 	b, err := json.Marshal(resp)
 	if err != nil {
-		log.Printf("encode error: %v", err)
-		writeJSONError(w, "internal error", http.StatusInternalServerError)
-		return
+		return nil, err
 	}
 	if a.redisClient != nil {
-		if setErr := a.redisClient.Set(r.Context(), cacheKey, b, a.cacheTTL).Err(); setErr != nil {
-			log.Printf("cache set error: %v", setErr)
+		if err := a.redisClient.Set(ctx, cacheKey, b, keep).Err(); err != nil {
+			log.Printf("cache set error: %v", err)
 		}
 	}
-	w.Header().Set("Content-Type", "application/json")
-	w.Write(b) //nolint:errcheck
+	return b, nil
 }
 
 func main() {

@@ -1,13 +1,18 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/redis/go-redis/v9"
 )
 
 // TestNotFoundHandler verifies that unrecognised paths return 404 with no body.
@@ -437,5 +442,172 @@ func TestCollectionUnknownUserReturns404(t *testing.T) {
 
 	if w.Code != http.StatusNotFound {
 		t.Fatalf("expected 404, got %d", w.Code)
+	}
+}
+
+// fakeRedis answers the client's commands from memory, so tests need no server.
+type fakeRedis struct {
+	mu      sync.Mutex
+	values  map[string]string
+	expires map[string]time.Time
+}
+
+func newFakeRedis() (*fakeRedis, *redis.Client) {
+	f := &fakeRedis{values: map[string]string{}, expires: map[string]time.Time{}}
+	c := redis.NewClient(&redis.Options{Addr: "unused:6379"})
+	c.AddHook(f)
+	return f, c
+}
+
+func (f *fakeRedis) save(key, value string, left time.Duration) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.values[key], f.expires[key] = value, time.Now().Add(left)
+}
+
+func (f *fakeRedis) get(key string) (string, time.Duration, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	v, ok := f.values[key]
+	return v, time.Until(f.expires[key]), ok
+}
+
+func (f *fakeRedis) DialHook(next redis.DialHook) redis.DialHook { return next }
+
+func (f *fakeRedis) ProcessHook(redis.ProcessHook) redis.ProcessHook {
+	return func(_ context.Context, cmd redis.Cmder) error { return f.run(cmd) }
+}
+
+func (f *fakeRedis) ProcessPipelineHook(redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return func(_ context.Context, cmds []redis.Cmder) error {
+		var first error
+		for _, cmd := range cmds {
+			if err := f.run(cmd); err != nil && first == nil {
+				first = err
+			}
+		}
+		return first
+	}
+}
+
+func (f *fakeRedis) run(cmd redis.Cmder) error {
+	key, _ := cmd.Args()[1].(string)
+	value, left, ok := f.get(key)
+	switch c := cmd.(type) {
+	case *redis.StringCmd: // GET
+		if !ok {
+			c.SetErr(redis.Nil)
+			return redis.Nil
+		}
+		c.SetVal(value)
+	case *redis.DurationCmd: // PTTL
+		c.SetVal(left)
+	case *redis.StatusCmd: // SET key value ex seconds
+		seconds, _ := c.Args()[4].(int64)
+		b, _ := c.Args()[2].([]byte)
+		f.save(key, string(b), time.Duration(seconds)*time.Second)
+	case *redis.BoolCmd: // SET key value ex seconds nx
+		if !ok {
+			f.save(key, "1", time.Minute)
+		}
+		c.SetVal(!ok)
+	case *redis.IntCmd: // DEL
+		f.mu.Lock()
+		delete(f.values, key)
+		f.mu.Unlock()
+	}
+	return nil
+}
+
+const savedKey = "collection:me:sort=artist&sort_order=asc:1"
+
+// TestSavedPages verifies what a visitor gets and what Redis holds after, for each age of saved page.
+func TestSavedPages(t *testing.T) {
+	const fresh = `{"page":1,"pages":1,"items":0,"releases":[]}`
+	cases := map[string]struct {
+		left       time.Duration // time the saved page has left, 0 for none saved
+		status     int           // what Discogs answers
+		wantCache  string
+		wantBody   string
+		wantCalls  int32
+		wantStored string
+	}{
+		"none saved":              {0, 200, "", fresh, 1, fresh},
+		"new page":                {cacheKeep - time.Minute, 200, "HIT", "old", 0, "old"},
+		"old page":                {cacheKeep - time.Hour, 200, "STALE", "old", 1, fresh},
+		"old page, Discogs down":  {cacheKeep - time.Hour, 429, "STALE", "old", 1, "old"},
+		"old page, user now gone": {cacheKeep - time.Hour, 404, "STALE", "old", 1, ""},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			var calls atomic.Int32
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				calls.Add(1)
+				w.WriteHeader(tc.status)
+				json.NewEncoder(w).Encode(discogsCollection{Pagination: discogsPagination{Page: 1, Pages: 1}}) //nolint:errcheck
+			}))
+			defer ts.Close()
+			f, client := newFakeRedis()
+			if tc.left > 0 {
+				f.save(savedKey, "old", tc.left)
+			}
+			a := &app{discogsBase: ts.URL, httpClient: ts.Client(), token: "t", defaultUsername: "me", redisClient: client, cacheTTL: 5 * time.Minute}
+
+			w := httptest.NewRecorder()
+			a.collectionHandler(w, httptest.NewRequest(http.MethodGet, "/collection", nil))
+			if got := w.Header().Get("X-Cache"); got != tc.wantCache {
+				t.Errorf("X-Cache = %q, want %q", got, tc.wantCache)
+			}
+			if got := w.Body.String(); got != tc.wantBody {
+				t.Errorf("body = %q, want %q", got, tc.wantBody)
+			}
+
+			deadline := time.Now().Add(2 * time.Second)
+			stored, _, _ := f.get(savedKey)
+			for (stored != tc.wantStored || calls.Load() != tc.wantCalls) && time.Now().Before(deadline) {
+				time.Sleep(5 * time.Millisecond)
+				stored, _, _ = f.get(savedKey)
+			}
+			if stored != tc.wantStored || calls.Load() != tc.wantCalls {
+				t.Errorf("stored %q after %d Discogs calls, want %q after %d", stored, calls.Load(), tc.wantStored, tc.wantCalls)
+			}
+		})
+	}
+}
+
+// TestRefreshRunsOncePerMinute verifies that a burst of visitors to an old page
+// sends Discogs one request, even when that request fails.
+func TestRefreshRunsOncePerMinute(t *testing.T) {
+	var calls atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer ts.Close()
+	f, client := newFakeRedis()
+	f.save(savedKey, "old", time.Hour)
+	a := &app{discogsBase: ts.URL, httpClient: ts.Client(), redisClient: client}
+	for range 10 {
+		a.refreshPage(savedKey, ts.URL, 1, cacheKeep)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("Discogs got %d requests, want 1", got)
+	}
+}
+
+// TestOtherUsersExpireAtTTL verifies that only the default user's pages are kept for days.
+func TestOtherUsersExpireAtTTL(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		json.NewEncoder(w).Encode(discogsCollection{Pagination: discogsPagination{Page: 1, Pages: 1}}) //nolint:errcheck
+	}))
+	defer ts.Close()
+	f, client := newFakeRedis()
+	a := &app{discogsBase: ts.URL, httpClient: ts.Client(), defaultUsername: "me", redisClient: client, cacheTTL: 5 * time.Minute}
+	for user, want := range map[string]time.Duration{"me": cacheKeep, "other": 5 * time.Minute} {
+		a.collectionHandler(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/collection?username="+user, nil))
+		_, left, ok := f.get("collection:" + user + ":sort=artist&sort_order=asc:1")
+		if !ok || left > want || left < want-time.Minute {
+			t.Errorf("%s: saved=%v with %v left, want about %v", user, ok, left, want)
+		}
 	}
 }
